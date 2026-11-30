@@ -1,6 +1,6 @@
 use crate::chunk::{Chunk, OpCode};
 use crate::scanner::Token;
-use crate::values::{Object, Value};
+use crate::values::{Object, Value, ValueDisplay};
 
 enum JumpDir {
     Back,
@@ -111,11 +111,8 @@ fn const_instr(name: &'static str, mut offset: usize, chunk: &Chunk) -> usize {
 
 pub fn dbg_mem(stack: &Vec<Value>, heap: &Vec<Object>) {
     for slot in stack.iter() {
-        if let Value::Object(id) = slot {
-            print!("[ {} ]", heap[id.0])
-        } else {
-            print!("[ {slot} ]");
-        }
+        let printable_value = ValueDisplay::new(slot, heap);
+        print!("[ {} ]", printable_value)
     }
     println!();
 }

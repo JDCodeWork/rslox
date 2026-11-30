@@ -1,4 +1,6 @@
-use std::fmt;
+use std::{fmt, unreachable, write};
+
+use crate::chunk::ChunkRef;
 
 pub enum ArithmeticError {
     DivisionByZero,
@@ -29,7 +31,7 @@ pub enum Constant {
     Nil,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Value {
     Number(f64),
     Boolean(bool),
@@ -37,42 +39,83 @@ pub enum Value {
     Nil,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct ValueDisplay<'a> {
+    value: &'a Value,
+    heap: &'a Vec<Object>,
+}
+
+impl<'a> ValueDisplay<'a> {
+    pub fn new(value: &'a Value, heap: &'a Vec<Object>) -> Self {
+        Self { value, heap }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ObjRef(pub usize);
 
 pub enum Object {
     String(StrObj),
+    Function(FnObj),
 }
 
-impl fmt::Display for Object {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Object {
+    pub fn as_str(&self) -> Option<&StrObj> {
         match self {
-            Object::String(str) => write!(f, "{}", str.chars),
+            Object::String(s) => Some(s),
+            _ => None,
         }
     }
 }
 
 pub struct StrObj {
-    pub lenght: usize,
     pub chars: Box<str>,
 }
 
 impl StrObj {
     pub fn new(s: &str) -> Self {
+        Self { chars: s.into() }
+    }
+}
+
+pub struct FnObj {
+    pub arity: usize,
+    pub name: ObjRef,
+    pub chunk: ChunkRef,
+}
+
+impl FnObj {
+    pub fn new() -> Self {
         Self {
-            lenght: s.len(),
-            chars: s.into(),
+            arity: 0,
+            chunk: ChunkRef(0),
+            name: ObjRef(0),
         }
     }
 }
 
-impl fmt::Display for Value {
+impl fmt::Display for ValueDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Number(n) => write!(f, "{n}"),
-            Self::Boolean(b) => write!(f, "{b}"),
-            Self::Object(_) => write!(f, "obj"),
-            Self::Nil => write!(f, "nil"),
+        if let &Value::Object(obj) = self.value {
+            let obj_val = &self.heap[obj.0];
+
+            return match obj_val {
+                Object::String(s) => write!(f, "{}", s.chars),
+                Object::Function(fun) => {
+                    let fun_name_display = ValueDisplay {
+                        heap: self.heap,
+                        value: &Value::Object(fun.name),
+                    };
+
+                    write!(f, "<fn {}>", fun_name_display)
+                }
+            };
+        }
+
+        match self.value {
+            Value::Number(n) => write!(f, "{n}"),
+            Value::Boolean(b) => write!(f, "{b}"),
+            Value::Nil => write!(f, "nil"),
+            _ => unreachable!(),
         }
     }
 }

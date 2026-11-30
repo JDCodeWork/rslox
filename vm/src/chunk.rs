@@ -56,6 +56,9 @@ pub enum OpCode {
     _COUNT,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChunkRef(pub usize);
+
 pub struct Chunk {
     pub rles: RleArr,
     pub code: Vec<Byte>,

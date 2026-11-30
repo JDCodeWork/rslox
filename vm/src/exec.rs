@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, println};
 
 use super::chunk::{Chunk, OpCode};
 
@@ -8,7 +8,9 @@ use super::dbg::{dbg_mem, disasm_instr};
 use crate::{
     compiler::Compiler,
     scanner::Span,
-    values::{ArithOp, ArithmeticError, CompareOp, Constant, ObjRef, Object, StrObj, Value},
+    values::{
+        ArithOp, ArithmeticError, CompareOp, Constant, ObjRef, Object, StrObj, Value, ValueDisplay,
+    },
 };
 
 #[derive(Debug)]
@@ -92,7 +94,7 @@ impl<'a> VM<'a> {
                 dbg_mem(&self.stack, &self.heap);
                 disasm_instr(self.ip, &self.chunk);
             }
-            // endregion: Debugging output (--features dbg)
+            // endregion
 
             let instr = self.read_byte();
 
@@ -225,12 +227,9 @@ impl<'a> VM<'a> {
 
     fn print(&mut self) -> ExecResult {
         let value = self.pop_stack()?;
-        if let Value::Object(id) = value {
-            println!("{}", self.heap[id.0]);
-        } else {
-            println!("{}", value);
-        }
 
+        let printable_value = ValueDisplay::new(&value, &self.heap);
+        println!("{}", printable_value);
         Ok(())
     }
 
@@ -273,11 +272,12 @@ impl<'a> VM<'a> {
         match (a, b, op) {
             (Object::String(_), Object::String(_), CompareOp::Equal) => a_ref == b_ref,
             (Object::String(a_str), Object::String(b_str), CompareOp::Less) => {
-                a_str.lenght < b_str.lenght
+                a_str.chars.len() < b_str.chars.len()
             }
             (Object::String(a_str), Object::String(b_str), CompareOp::Greater) => {
-                a_str.lenght > b_str.lenght
+                a_str.chars.len() > b_str.chars.len()
             }
+            (_, Object::Function(_), _) | (Object::Function(_), _, _) => false,
         }
     }
 
