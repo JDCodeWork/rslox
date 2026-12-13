@@ -6,7 +6,8 @@ use super::chunk::{Chunk, OpCode};
 use super::dbg::{dbg_mem, disasm_instr};
 
 use crate::{
-    compiler::Compiler,
+    chunk::ChunkRef,
+    compiler::{Compiler, FunctionType},
     scanner::Span,
     values::{
         ArithOp, ArithmeticError, CompareOp, Constant, ObjRef, Object, StrObj, Value, ValueDisplay,
@@ -53,34 +54,59 @@ impl<T> Interner<T> {
     }
 }
 
+pub struct CompileContext<'src, 'vm> {
+    pub source: &'src str,
+
+    pub curr_chunk: &'vm ChunkRef,
+    pub chunks: &'vm mut Vec<Chunk>,
+    pub heap: &'vm mut Vec<Object>,
+}
+
 pub struct VM<'a> {
-    pub chunk: Chunk,
+    pub curr_chunk: ChunkRef,
+
     pub stack: Vec<Value>,
     pub heap: Vec<Object>,
-    pub src: &'a str,
+    pub source: &'a str,
     pub ip: usize,
 
+    pub chunks: Vec<Chunk>,
     pub strings: Interner<ObjRef>,
     pub globals: Interner<Value>,
 }
 
 impl<'a> VM<'a> {
     pub fn interpret(source: &str) -> ExecResult {
-        let mut chunk = Chunk::new();
-        let mut c = Compiler::new(source, &mut chunk);
+        let mut chunks = Vec::new();
+        let mut heap = Vec::new();
+
+        let curr_chunk = ChunkRef(0);
+
+        let mut compile_context = CompileContext {
+            curr_chunk: &curr_chunk,
+            heap: &mut heap,
+
+            chunks: &mut chunks,
+            source,
+        };
+
+        let mut c = Compiler::new(FunctionType::Script, &mut compile_context);
 
         if !c.compile() {
             return Err(ExecErr::CompileErr);
         }
 
         let mut vm = VM {
-            chunk,
-            ip: 0,
+            curr_chunk,
+
             stack: Vec::new(),
-            heap: Vec::new(),
+            heap,
+            source,
+            ip: 0,
+
+            chunks,
             strings: Interner::new(),
             globals: Interner::new(),
-            src: source,
         };
 
         vm.run()
@@ -92,7 +118,7 @@ impl<'a> VM<'a> {
             #[cfg(feature = "dbg")]
             {
                 dbg_mem(&self.stack, &self.heap);
-                disasm_instr(self.ip, &self.chunk);
+                disasm_instr(self.ip, &self.chunks[self.curr_chunk.0]);
             }
             // endregion
 
@@ -175,7 +201,7 @@ impl<'a> VM<'a> {
 
     fn set_global(&mut self) -> ExecResult {
         let span = self.read_str()?;
-        let var_name = &self.src[span.start..span.end];
+        let var_name = &self.source[span.start..span.end];
 
         let value = self.last_stack()?;
         if self.globals.set(var_name, value) {
@@ -196,7 +222,7 @@ impl<'a> VM<'a> {
 
     fn get_global(&mut self) -> ExecResult {
         let span = self.read_str()?;
-        let var_name = &self.src[span.start..span.end];
+        let var_name = &self.source[span.start..span.end];
 
         let Some(value) = self.globals.get(var_name) else {
             self.runtime_err(&format!("Undefine variable '{var_name}'"));
@@ -220,7 +246,7 @@ impl<'a> VM<'a> {
         let Span { start, end } = self.read_str()?;
 
         let value = self.pop_stack()?;
-        self.globals.set(&self.src[start..end], value);
+        self.globals.set(&self.source[start..end], value);
 
         Ok(())
     }
@@ -353,7 +379,7 @@ impl<'a> VM<'a> {
             Constant::Boolean(b) => Value::Boolean(b),
             Constant::Nil => Value::Nil,
             Constant::String { start, end } => {
-                let str_ref = self.intern_string(&self.src[start..end]);
+                let str_ref = self.intern_string(&self.source[start..end]);
                 Value::Object(str_ref)
             }
         };
@@ -381,7 +407,8 @@ impl<'a> VM<'a> {
     }
 
     fn runtime_err(&mut self, msg: &str) {
-        let line = self.chunk.rles.get_ln(self.ip - 1);
+        let curr_ip = self.ip;
+        let line = self.read_curr_chunk().rles.get_ln(curr_ip - 1);
         eprintln!("{msg} [line {line}] in script");
         self.stack.clear();
     }
@@ -405,7 +432,11 @@ impl<'a> VM<'a> {
     }
 
     fn read_short(&mut self) -> u16 {
-        let bytes = [self.chunk.code[self.ip], self.chunk.code[self.ip + 1]];
+        let curr_ip = self.ip;
+        let bytes = [
+            self.read_curr_chunk().code[curr_ip],
+            self.read_curr_chunk().code[curr_ip + 1],
+        ];
         self.ip += 2;
 
         u16::from_be_bytes(bytes)
@@ -425,14 +456,19 @@ impl<'a> VM<'a> {
     fn read_const(&mut self) -> &Constant {
         let const_ = self.read_byte();
 
-        &self.chunk.constants[const_ as usize]
+        &self.read_curr_chunk().constants[const_ as usize]
     }
 
     #[inline]
     fn read_byte(&mut self) -> u8 {
-        let byte = self.chunk.code[self.ip];
+        let curr_ip = self.ip;
+        let byte = self.read_curr_chunk().code[curr_ip];
         self.ip += 1;
 
         byte
+    }
+
+    fn read_curr_chunk(&mut self) -> &Chunk {
+        &self.chunks[self.curr_chunk.0]
     }
 }

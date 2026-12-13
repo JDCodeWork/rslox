@@ -79,16 +79,16 @@ impl StrObj {
 
 pub struct FnObj {
     pub arity: usize,
-    pub name: ObjRef,
-    pub chunk: ChunkRef,
+    pub name: Option<ObjRef>,
+    pub chunk_ref: ChunkRef,
 }
 
 impl FnObj {
-    pub fn new() -> Self {
+    pub fn new(arity: usize, chunk_ref: ChunkRef, name: Option<ObjRef>) -> Self {
         Self {
-            arity: 0,
-            chunk: ChunkRef(0),
-            name: ObjRef(0),
+            arity,
+            chunk_ref,
+            name,
         }
     }
 }
@@ -101,9 +101,13 @@ impl fmt::Display for ValueDisplay<'_> {
             return match obj_val {
                 Object::String(s) => write!(f, "{}", s.chars),
                 Object::Function(fun) => {
+                    let Some(fn_name_ref) = fun.name else {
+                        return write!(f, "<script>");
+                    };
+
                     let fun_name_display = ValueDisplay {
                         heap: self.heap,
-                        value: &Value::Object(fun.name),
+                        value: &Value::Object(fn_name_ref),
                     };
 
                     write!(f, "<fn {}>", fun_name_display)

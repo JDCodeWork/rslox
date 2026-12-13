@@ -1,8 +1,13 @@
 use crate::{
+    chunk::ChunkRef,
+    exec::CompileContext,
     scanner::Scanner,
-    values::{ArithOp, Constant},
+    values::{
+        ArithOp, Constant, FnObj, ObjRef,
+        Object::{self},
+    },
 };
-use std::{collections::HashMap, str::FromStr, u8};
+use std::{collections::HashMap, str::FromStr, u8, vec};
 
 use crate::{
     chunk::{Byte, Chunk, OpCode},
@@ -79,74 +84,58 @@ struct Local {
     ready: bool,
 }
 
-#[derive(Default)]
-struct CompilerContext {
+pub enum FunctionType {
+    Script,
+    _Function,
+}
+
+pub struct Compiler<'src, 'ctx> {
+    parser: Parser,
+    scanner: Scanner<'src>,
+    context: &'ctx mut CompileContext<'src, 'ctx>,
+
     locals: Vec<Local>,
     scope: usize,
+
+    _fn_ref: ObjRef,
+    _fn_type: FunctionType,
 }
 
-impl CompilerContext {
+impl<'src, 'ctx> Compiler<'src, 'ctx> {
     const MAX_LOCALS: usize = (u8::MAX as usize) + 1;
 
-    fn add_local(&mut self, name: Token) -> Result<(), &'static str> {
-        if self.locals.len() == Self::MAX_LOCALS {
-            return Err("Too many local variables in function.");
-        }
-
-        let local = Local {
-            name,
-            depth: self.scope,
-            ready: false,
-        };
-
-        self.locals.push(local);
-
-        Ok(())
-    }
-
-    fn begin_scope(&mut self) {
-        self.scope += 1;
-    }
-
-    fn end_scope(&mut self) -> usize {
-        self.scope -= 1;
-
-        let mut pops = 0;
-        while let Some(local) = self.locals.last() {
-            if local.depth <= self.scope {
-                break;
-            }
-
-            self.locals.pop();
-            pops += 1;
-        }
-
-        pops
-    }
-}
-
-pub struct Compiler<'a> {
-    parser: Parser,
-    scanner: Scanner<'a>,
-
-    chunk: &'a mut Chunk,
-    context: CompilerContext,
-    source: &'a str,
-}
-
-impl<'a> Compiler<'a> {
-    pub fn new(source: &'a str, chunk: &'a mut Chunk) -> Self {
+    pub fn new(_fn_type: FunctionType, context: &'ctx mut CompileContext<'src, 'ctx>) -> Self {
         let mut parser = Parser::default();
         parser.define_rules();
 
-        let scanner = Scanner::new(source);
+        let scanner = Scanner::new(context.source);
+        let _fn_ref = ObjRef(context.heap.len());
+
+        let mut locals = Vec::new();
+        let _this_local = Local {
+            depth: 0,
+            name: Token::default(),
+            ready: true,
+        };
+        locals.push(_this_local);
+
+        let curr_chunk = ChunkRef(context.chunks.len());
+        context.chunks.push(Chunk::new());
+
+        let fn_obj = FnObj::new(0, curr_chunk, None);
+        context.heap.push(Object::Function(fn_obj));
 
         Self {
             parser,
             scanner,
-            source,
-            chunk,
-            context: CompilerContext::default(),
+
+            locals,
+            scope: 0,
+
+            context,
+
+            _fn_ref,
+            _fn_type,
         }
     }
 
@@ -200,8 +189,8 @@ impl<'a> Compiler<'a> {
     }
 
     fn def_var(&mut self, var: Byte) {
-        if self.context.scope > 0 {
-            if let Some(local) = self.context.locals.last_mut() {
+        if self.scope > 0 {
+            if let Some(local) = self.locals.last_mut() {
                 local.ready = true;
             }
 
@@ -219,7 +208,7 @@ impl<'a> Compiler<'a> {
 
         let name = self.parser.prev.span;
         self.declare_var();
-        if self.context.scope > 0 {
+        if self.scope > 0 {
             return 0;
         }
 
@@ -230,15 +219,15 @@ impl<'a> Compiler<'a> {
     }
 
     fn declare_var(&mut self) {
-        if self.context.scope == 0 {
+        if self.scope == 0 {
             return;
         }
 
         let name = self.parser.prev;
         let mut had_err = None;
 
-        for local in self.context.locals.iter().rev() {
-            if local.ready && local.depth < self.context.scope {
+        for local in self.locals.iter().rev() {
+            if local.ready && local.depth < self.scope {
                 break;
             }
 
@@ -252,7 +241,7 @@ impl<'a> Compiler<'a> {
             self.error_at(name, err);
         }
 
-        if let Err(msg) = self.context.add_local(name) {
+        if let Err(msg) = self.add_local(name) {
             self.error_at(name, msg);
         }
     }
@@ -314,7 +303,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn resolve_local(&mut self, name: Token) -> Option<u8> {
-        for (idx, local) in self.context.locals.iter().enumerate().rev() {
+        for (idx, local) in self.locals.iter().enumerate().rev() {
             if !self.idents_equals(name, local.name) {
                 continue;
             }
@@ -395,7 +384,7 @@ impl<'a> Compiler<'a> {
 
     fn for_stmt(&mut self) {
         self.advance(); // Consume 'for'
-        self.context.begin_scope();
+        self.begin_scope();
 
         self.consume(TokenKind::LeftParen, "Expect '(' after 'for'.");
         // INITIALIZER
@@ -409,7 +398,7 @@ impl<'a> Compiler<'a> {
         }
 
         // CONDITION
-        let mut for_start = self.chunk.code.len();
+        let mut for_start = self.read_curr_chunk().code.len();
         let jump_for = (!self._match(TokenKind::Semicolon)).then(|| {
             self.expression();
             self.consume(TokenKind::Semicolon, "Expect ';' after condition.");
@@ -421,7 +410,7 @@ impl<'a> Compiler<'a> {
 
         if !self._match(TokenKind::RightParen) {
             let jump_incr = self.emit_jump(OpCode::Jump);
-            let incr_start = self.chunk.code.len();
+            let incr_start = self.read_curr_chunk().code.len();
 
             self.expression();
             self.emit_byte(OpCode::Pop);
@@ -440,14 +429,14 @@ impl<'a> Compiler<'a> {
             self.emit_byte(OpCode::Pop);
         }
 
-        let pops = self.context.end_scope();
+        let pops = self.end_scope();
         self.emit_n_bytes(pops, OpCode::Pop as u8);
     }
 
     fn while_stmt(&mut self) {
         self.advance(); // Consume 'while'
 
-        let while_start = self.chunk.code.len();
+        let while_start = self.read_curr_chunk().code.len();
 
         self.consume(TokenKind::LeftParen, "Expect '(' after 'while'.");
         self.expression();
@@ -492,10 +481,10 @@ impl<'a> Compiler<'a> {
     fn block_stmt(&mut self) {
         self.advance(); // Consume '{'
 
-        self.context.begin_scope();
+        self.begin_scope();
         self.block();
 
-        let pops = self.context.end_scope();
+        let pops = self.end_scope();
         self.emit_n_bytes(pops, OpCode::Pop as u8);
     }
 
@@ -526,7 +515,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn number(&mut self) {
-        let str = self.parser.prev.lexeme(self.source);
+        let str = self.parser.prev.lexeme(self.context.source);
         // The scanner has the job of ensuring that the lexeme is a number
         let val = f64::from_str(str).unwrap();
         let const_ = self.make_constant(Constant::Number(val));
@@ -643,7 +632,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn make_constant(&mut self, constant: Constant) -> Byte {
-        let const_idx = self.chunk.add_const(constant);
+        let const_idx = self.edit_curr_chunk().add_const(constant);
 
         if const_idx > u8::MAX as usize {
             self.error("Too many constants in a chunk");
@@ -749,25 +738,25 @@ impl<'a> Compiler<'a> {
     }
 
     fn idents_equals(&self, a: Token, b: Token) -> bool {
-        let a_str = &self.source[a.span.start..a.span.end];
-        let b_str = &self.source[b.span.start..b.span.end];
+        let a_str = &self.context.source[a.span.start..a.span.end];
+        let b_str = &self.context.source[b.span.start..b.span.end];
 
         a_str == b_str
     }
 
     fn path_jump(&mut self, offset: usize) {
-        let jump = self.chunk.code.len() - offset - 2;
+        let jump = self.read_curr_chunk().code.len() - offset - 2;
         if jump > u16::MAX as usize {
             self.error("Too much code to jump over.");
         }
 
-        self.chunk.code[offset] = (jump >> 8) as u8;
-        self.chunk.code[offset + 1] = jump as u8;
+        self.edit_curr_chunk().code[offset] = (jump >> 8) as u8;
+        self.edit_curr_chunk().code[offset + 1] = jump as u8;
     }
 
     fn emit_loop(&mut self, loop_start: usize) {
         self.emit_byte(OpCode::Loop);
-        let offset = self.chunk.code.len() - loop_start + 2;
+        let offset = self.read_curr_chunk().code.len() - loop_start + 2;
         if offset > u16::MAX as usize {
             self.error("Loop body too large.");
         }
@@ -780,7 +769,7 @@ impl<'a> Compiler<'a> {
         self.emit_byte(jmp_kind);
         self.emit_bytes(0xff, 0xff);
 
-        self.chunk.code.len() - 2
+        self.read_curr_chunk().code.len() - 2
     }
 
     fn emit_n_bytes(&mut self, n: usize, byte: Byte) {
@@ -790,7 +779,8 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_byte<B: Into<u8>>(&mut self, b: B) {
-        self.chunk.write(b.into(), self.parser.prev.line);
+        let prev_line = self.parser.prev.line;
+        self.edit_curr_chunk().write(b.into(), prev_line);
     }
 
     fn emit_bytes<B: Into<u8>>(&mut self, b1: B, b2: B) {
@@ -816,6 +806,50 @@ impl<'a> Compiler<'a> {
         eprintln!("{msg}");
 
         self.parser.had_err = true;
+    }
+
+    fn add_local(&mut self, name: Token) -> Result<(), &'static str> {
+        if self.locals.len() == Self::MAX_LOCALS {
+            return Err("Too many local variables in function.");
+        }
+
+        let local = Local {
+            name,
+            depth: self.scope,
+            ready: false,
+        };
+
+        self.locals.push(local);
+
+        Ok(())
+    }
+
+    fn begin_scope(&mut self) {
+        self.scope += 1;
+    }
+
+    fn end_scope(&mut self) -> usize {
+        self.scope -= 1;
+
+        let mut pops = 0;
+        while let Some(local) = self.locals.last() {
+            if local.depth <= self.scope {
+                break;
+            }
+
+            self.locals.pop();
+            pops += 1;
+        }
+
+        pops
+    }
+
+    fn read_curr_chunk(&mut self) -> &Chunk {
+        &self.context.chunks[self.context.curr_chunk.0]
+    }
+
+    fn edit_curr_chunk(&mut self) -> &mut Chunk {
+        &mut self.context.chunks[self.context.curr_chunk.0]
     }
 }
 
