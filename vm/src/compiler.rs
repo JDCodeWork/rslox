@@ -2,12 +2,9 @@ use crate::{
     chunk::ChunkRef,
     exec::CompileContext,
     scanner::Scanner,
-    values::{
-        ArithOp, Constant, FnObj, ObjRef,
-        Object::{self},
-    },
+    values::{ArithOp, Constant, FnObj},
 };
-use std::{collections::HashMap, str::FromStr, u8, vec};
+use std::{collections::HashMap, str::FromStr, vec};
 
 use crate::{
     chunk::{Byte, Chunk, OpCode},
@@ -89,28 +86,37 @@ pub enum FunctionType {
     _Function,
 }
 
-pub struct Compiler<'src, 'ctx> {
+pub struct Compiler<'src, 'vm> {
+    chunk: Chunk,
+
     parser: Parser,
     scanner: Scanner<'src>,
-    context: &'ctx mut CompileContext<'src, 'ctx>,
+
+    context: &'vm mut CompileContext<'vm>,
 
     locals: Vec<Local>,
     scope: usize,
 
-    _fn_ref: ObjRef,
+    source: &'src str,
+
     _fn_type: FunctionType,
 }
 
-impl<'src, 'ctx> Compiler<'src, 'ctx> {
+impl<'src, 'vm> Compiler<'src, 'vm> {
     const MAX_LOCALS: usize = (u8::MAX as usize) + 1;
 
-    pub fn new(_fn_type: FunctionType, context: &'ctx mut CompileContext<'src, 'ctx>) -> Self {
+    pub fn new(
+        _fn_type: FunctionType,
+        source: &'src str,
+        context: &'vm mut CompileContext<'vm>,
+    ) -> Self {
         let mut parser = Parser::default();
         parser.define_rules();
 
-        let scanner = Scanner::new(context.source);
-        let _fn_ref = ObjRef(context.heap.len());
+        let scanner = Scanner::new(source);
+        let chunk = Chunk::new();
 
+        // Create this fn
         let mut locals = Vec::new();
         let _this_local = Local {
             depth: 0,
@@ -119,27 +125,23 @@ impl<'src, 'ctx> Compiler<'src, 'ctx> {
         };
         locals.push(_this_local);
 
-        let curr_chunk = ChunkRef(context.chunks.len());
-        context.chunks.push(Chunk::new());
-
-        let fn_obj = FnObj::new(0, curr_chunk, None);
-        context.heap.push(Object::Function(fn_obj));
-
         Self {
+            chunk,
+            context,
+
             parser,
             scanner,
 
             locals,
             scope: 0,
 
-            context,
+            source,
 
-            _fn_ref,
             _fn_type,
         }
     }
 
-    pub fn compile(&mut self) -> bool {
+    pub fn compile(mut self) -> Result<FnObj, ()> {
         self.advance();
 
         while !self._match(TokenKind::EOF) {
@@ -147,7 +149,15 @@ impl<'src, 'ctx> Compiler<'src, 'ctx> {
         }
         self.emit_byte(OpCode::Return);
 
-        !self.parser.had_err
+        if self.parser.had_err {
+            return Err(());
+        }
+
+        let chunk_ref = ChunkRef(self.context.chunks.len());
+        self.context.chunks.push(self.chunk);
+        let func = FnObj::new(0, chunk_ref, None);
+
+        Ok(func)
     }
 
     fn declaration(&mut self) {
@@ -398,7 +408,7 @@ impl<'src, 'ctx> Compiler<'src, 'ctx> {
         }
 
         // CONDITION
-        let mut for_start = self.read_curr_chunk().code.len();
+        let mut for_start = self.chunk.code.len();
         let jump_for = (!self._match(TokenKind::Semicolon)).then(|| {
             self.expression();
             self.consume(TokenKind::Semicolon, "Expect ';' after condition.");
@@ -410,7 +420,7 @@ impl<'src, 'ctx> Compiler<'src, 'ctx> {
 
         if !self._match(TokenKind::RightParen) {
             let jump_incr = self.emit_jump(OpCode::Jump);
-            let incr_start = self.read_curr_chunk().code.len();
+            let incr_start = self.chunk.code.len();
 
             self.expression();
             self.emit_byte(OpCode::Pop);
@@ -436,7 +446,7 @@ impl<'src, 'ctx> Compiler<'src, 'ctx> {
     fn while_stmt(&mut self) {
         self.advance(); // Consume 'while'
 
-        let while_start = self.read_curr_chunk().code.len();
+        let while_start = self.chunk.code.len();
 
         self.consume(TokenKind::LeftParen, "Expect '(' after 'while'.");
         self.expression();
@@ -515,7 +525,7 @@ impl<'src, 'ctx> Compiler<'src, 'ctx> {
     }
 
     fn number(&mut self) {
-        let str = self.parser.prev.lexeme(self.context.source);
+        let str = self.parser.prev.lexeme(self.source);
         // The scanner has the job of ensuring that the lexeme is a number
         let val = f64::from_str(str).unwrap();
         let const_ = self.make_constant(Constant::Number(val));
@@ -632,7 +642,7 @@ impl<'src, 'ctx> Compiler<'src, 'ctx> {
     }
 
     fn make_constant(&mut self, constant: Constant) -> Byte {
-        let const_idx = self.edit_curr_chunk().add_const(constant);
+        let const_idx = self.chunk.add_const(constant);
 
         if const_idx > u8::MAX as usize {
             self.error("Too many constants in a chunk");
@@ -738,25 +748,25 @@ impl<'src, 'ctx> Compiler<'src, 'ctx> {
     }
 
     fn idents_equals(&self, a: Token, b: Token) -> bool {
-        let a_str = &self.context.source[a.span.start..a.span.end];
-        let b_str = &self.context.source[b.span.start..b.span.end];
+        let a_str = &self.source[a.span.start..a.span.end];
+        let b_str = &self.source[b.span.start..b.span.end];
 
         a_str == b_str
     }
 
     fn path_jump(&mut self, offset: usize) {
-        let jump = self.read_curr_chunk().code.len() - offset - 2;
+        let jump = self.chunk.code.len() - offset - 2;
         if jump > u16::MAX as usize {
             self.error("Too much code to jump over.");
         }
 
-        self.edit_curr_chunk().code[offset] = (jump >> 8) as u8;
-        self.edit_curr_chunk().code[offset + 1] = jump as u8;
+        self.chunk.code[offset] = (jump >> 8) as u8;
+        self.chunk.code[offset + 1] = jump as u8;
     }
 
     fn emit_loop(&mut self, loop_start: usize) {
         self.emit_byte(OpCode::Loop);
-        let offset = self.read_curr_chunk().code.len() - loop_start + 2;
+        let offset = self.chunk.code.len() - loop_start + 2;
         if offset > u16::MAX as usize {
             self.error("Loop body too large.");
         }
@@ -769,7 +779,7 @@ impl<'src, 'ctx> Compiler<'src, 'ctx> {
         self.emit_byte(jmp_kind);
         self.emit_bytes(0xff, 0xff);
 
-        self.read_curr_chunk().code.len() - 2
+        self.chunk.code.len() - 2
     }
 
     fn emit_n_bytes(&mut self, n: usize, byte: Byte) {
@@ -780,7 +790,7 @@ impl<'src, 'ctx> Compiler<'src, 'ctx> {
 
     fn emit_byte<B: Into<u8>>(&mut self, b: B) {
         let prev_line = self.parser.prev.line;
-        self.edit_curr_chunk().write(b.into(), prev_line);
+        self.chunk.write(b.into(), prev_line);
     }
 
     fn emit_bytes<B: Into<u8>>(&mut self, b1: B, b2: B) {
@@ -842,14 +852,6 @@ impl<'src, 'ctx> Compiler<'src, 'ctx> {
         }
 
         pops
-    }
-
-    fn read_curr_chunk(&mut self) -> &Chunk {
-        &self.context.chunks[self.context.curr_chunk.0]
-    }
-
-    fn edit_curr_chunk(&mut self) -> &mut Chunk {
-        &mut self.context.chunks[self.context.curr_chunk.0]
     }
 }
 
